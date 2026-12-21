@@ -1,10 +1,12 @@
 """The base class for a 6-bus and 7-device :code:`gym-anm` environment."""
 
+import copy
 import datetime as dt
 import numpy as np
 from typing import Optional
 
 from gym_anm import ANMEnv
+from gym_anm.simulator.components import StorageUnit
 from .rendering.py import rendering
 from .network import network
 from .utils import random_date
@@ -43,6 +45,11 @@ class ANM6_Custom(ANMEnv):
         # Reward/constraint parameters, defaults from rl_agents/hyperparameters.py.
         self.env_params = default_env_params()
 
+        # simulator.transition is replaced so that ANMEnv.step goes through the fallback.
+        self.pfe_fallback_used = False
+        self._raw_transition = self.simulator.transition
+        self.simulator.transition = self._transition_with_fallback
+
         # Rendering variables.
         self.network_specs = self.simulator.get_rendering_specs()
         self.timestep_length = dt.timedelta(minutes=int(60 * delta_t))
@@ -52,6 +59,23 @@ class ANM6_Custom(ANMEnv):
         self.skipped_frames = None
         self.render_mode = None
         self.is_rendering = False
+
+    def _transition_with_fallback(self, P_load, P_pot, P_set, Q_set):
+        self.pfe_fallback_used = False
+        if not self.env_params["PFE_FALLBACK"]:
+            return self._raw_transition(P_load, P_pot, P_set, Q_set)
+        snapshot = copy.deepcopy({k: v for k, v in vars(self.simulator).items() if k != "transition"})
+        result = self._raw_transition(P_load, P_pot, P_set, Q_set)
+        if result[-1]:
+            return result
+        # The action made the power flow diverge: undo it and apply a neutral action
+        # (no curtailment, no reactive power, batteries idle), so that collapsing
+        # the network can never end the episode early.
+        vars(self.simulator).update(snapshot)
+        self.pfe_fallback_used = True
+        P_neutral = {i: 0.0 if isinstance(self.simulator.devices[i], StorageUnit) else P_pot[i]
+                     for i in P_set}
+        return self._raw_transition(P_load, P_pot, P_neutral, dict.fromkeys(Q_set, 0.0))
 
     def configure(self, **params):
         """Override reward/constraint parameters (keys from env.constraints.ENV_PARAM_KEYS)."""
@@ -134,6 +158,7 @@ class ANM6_Custom(ANMEnv):
         # Return safe values and let PFETerminationWrapper handle termination.
         pfe_ok = bool(getattr(self.simulator, "pfe_converged", True))
         info["pfe_converged"] = pfe_ok
+        info["pfe_fallback"] = self.pfe_fallback_used
         if not pfe_ok:
             info["constraint_costs"] = np.zeros(3, dtype=np.float32)
             info["reward_base_anm"] = float(r)

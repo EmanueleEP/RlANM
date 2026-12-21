@@ -30,6 +30,8 @@ ENV_PARAM_KEYS = (
     "SOC_HIGH",
     "BCP_SOC_LOW",
     "BCP_SOC_HIGH",
+    # Replace actions that make the power flow diverge with a neutral action.
+    "PFE_FALLBACK",
 )
 
 

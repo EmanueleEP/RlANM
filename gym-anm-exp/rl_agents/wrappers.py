@@ -2,6 +2,8 @@ import warnings
 import gymnasium as gym
 import numpy as np
 
+from .profiles import _time_of_day_steps
+
 
 
 class ForecastObsWrapper(gym.ObservationWrapper):
@@ -59,6 +61,38 @@ class ForecastObsWrapper(gym.ObservationWrapper):
         forecast = np.concatenate(feats, axis=0).astype(np.float32)
         return np.concatenate([np.asarray(observation, dtype=np.float32), forecast], axis=0)
 
+
+
+class TimeFeatureObsWrapper(gym.ObservationWrapper):
+    """Appends sin/cos of the time of day and of the weekday of the current profile row.
+
+    The raw time-of-day index puts 23:45 and 00:00 at opposite ends of its range,
+    and the environment exposes no weekday at all.
+    """
+
+    def __init__(self, env: gym.Env):
+        super().__init__(env)
+        base = env.unwrapped
+        self._bank = getattr(base, "external_profile_bank", None)
+        if self._bank is None or self._bank.weekday is None:
+            raise ValueError("TimeFeatureObsWrapper needs external profiles with a weekday "
+                             "(e.g. the SimBench banks of data_pipeline/build_profiles.py).")
+        self._steps_per_day = _time_of_day_steps(base)
+        if self._steps_per_day is None:
+            raise ValueError("TimeFeatureObsWrapper needs a time-of-day auxiliary variable.")
+        old_space = self.observation_space
+        self.observation_space = gym.spaces.Box(
+            low=np.concatenate([np.asarray(old_space.low, dtype=np.float32), -np.ones(4, np.float32)]),
+            high=np.concatenate([np.asarray(old_space.high, dtype=np.float32), np.ones(4, np.float32)]),
+            dtype=np.float32,
+        )
+
+    def observation(self, observation):
+        _, timestep = self.env.unwrapped._external_profile_position
+        day = 2 * np.pi * (timestep % self._steps_per_day) / self._steps_per_day
+        week = 2 * np.pi * self._bank.weekday[timestep] / 7
+        features = np.array([np.sin(day), np.cos(day), np.sin(week), np.cos(week)], dtype=np.float32)
+        return np.concatenate([np.asarray(observation, dtype=np.float32), features])
 
 
 class NormalizeActionWrapper(gym.Wrapper):
@@ -121,6 +155,9 @@ class PFETerminateWrapper(gym.Wrapper):
     -worst_step_cost / (1 - gamma), where worst_step_cost is the largest
     per-step cost (penalties included) seen so far: crashing then costs at least
     as much as paying the worst step for the rest of the discounted horizon.
+
+    When the environment replaced a diverging action with its neutral fallback
+    (info["pfe_fallback"]), the episode continues and only the base penalty is applied.
     """
 
     def __init__(self, env: gym.Env, penalty: float = 100.0, lambda_steps: float = 0.0,
@@ -161,6 +198,9 @@ class PFETerminateWrapper(gym.Wrapper):
             terminated = True
             info["pfe_terminated"] = True
             info["pfe_penalty"] = total_penalty
+        elif info.get("pfe_fallback", False):
+            reward = float(reward) - self.penalty
+            info["pfe_penalty"] = self.penalty
         else:
             self.worst_step_cost = max(self.worst_step_cost, -float(reward))
         return obs, reward, terminated, truncated, info
@@ -181,6 +221,7 @@ class LagrangianWrapper(gym.Wrapper):
         n_envs: int = 1,
         peak_weight: float = 0.2,
         pid_gains=None,
+        pid_d_ema=0.1,
         update_every: int = 0,
     ):
         super().__init__(env)
@@ -221,7 +262,10 @@ class LagrangianWrapper(gym.Wrapper):
             self.lam = np.full(self.n_constraints, float(lambda_init_arr[0]), dtype=np.float32)
         # The integral starts at the initial lambda, so a resumed run continues from it.
         self.pid_integral = self.lam.copy()
-        self.pid_prev_cost = None
+        # The derivative uses an exponential moving average of the cost: the
+        # per-episode cost is too noisy and max(0, delta) would bias lambda upwards.
+        self.pid_d_ema = float(pid_d_ema)
+        self.pid_cost_ema = None
 
         self.episode_cost = np.zeros(self.n_constraints, dtype=np.float32)
         self.episode_cost_max = np.zeros(self.n_constraints, dtype=np.float32)
@@ -316,9 +360,11 @@ class LagrangianWrapper(gym.Wrapper):
             # Clipping the integral to [0, lambda_max] prevents windup.
             self.pid_integral = np.clip(self.pid_integral + ki * gradient, 0.0, self.lambda_max)
             # Derivative only on rising cost, so it brakes overshoot without lowering lambda.
-            derivative = (np.zeros_like(effective_cost) if self.pid_prev_cost is None
-                          else np.maximum(0.0, effective_cost - self.pid_prev_cost))
-            self.pid_prev_cost = effective_cost.copy()
+            if self.pid_cost_ema is None:
+                self.pid_cost_ema = effective_cost.copy()
+            previous_ema = self.pid_cost_ema
+            self.pid_cost_ema = (1.0 - self.pid_d_ema) * previous_ema + self.pid_d_ema * effective_cost
+            derivative = np.maximum(0.0, self.pid_cost_ema - previous_ema)
             self.lam = np.clip(kp * gradient + self.pid_integral + kd * derivative,
                                0.0, self.lambda_max).astype(np.float32)
         

@@ -11,10 +11,16 @@ combines one day drawn from each pool (loads are drawn per node). Days never
 cross splits, so there is no leakage, but correlations between weather and
 consumption are not preserved.
 
+With --source simbench the banks come instead from SimBench (Meinecke et al.,
+Energies 2020), dataset 1-complete_data-mixed-all-0-sw of simbench 1.6.3: one
+year (2016) of 15-minute load, PV and wind profiles on the same timestamps, so
+the correlations between them are preserved. Whole weeks are interleaved
+between the splits, so that every split covers all seasons.
+
 Each split is saved as one scenario of consecutive days, in the format read by
 rl_agents/profiles.py (shape (1, days * 96, devices)), plus a JSON manifest.
 
-Usage: python -m data_pipeline.build_profiles [--datasets DIR] [--out DIR]
+Usage: python -m data_pipeline.build_profiles [--source dei|simbench] [--datasets DIR] [--out DIR]
 """
 
 import argparse
@@ -36,6 +42,18 @@ LOADS = {1: ("ipin04", 5.0), 3: ("ipin07", 20.0), 5: ("ipin02", 25.0)}
 PV_DEVICE, PV_MW = 2, 30.0
 WIND_DEVICE, WIND_MW = 4, 50.0
 WIND_RATED_KW = 3600.0
+
+# SimBench columns per Gym-ANM device. Loads: aggregated urban LV grid (house),
+# continuous-operation business profile G3 (factory), aggregated MV commercial
+# grid (node 5; the SimBench EV profiles are single chargers, too spiky for a
+# 25 MW load). Generation: profiles are per unit of rated power and are scaled
+# by the device sizes above. WP4 is an onshore park (capacity factor 0.29).
+SIMBENCH_LOADS = {1: "lv_urban6", 3: "G3-A", 5: "mv_comm"}
+SIMBENCH_PV, SIMBENCH_WIND = "PV3", "WP4"
+# Week w of the year goes to validation if w % 7 == 3, to test if w % 7 == 6
+# (7 weeks each), otherwise to train.
+SIMBENCH_WEEK_SPLIT = {3: "validation", 6: "test"}
+SIMBENCH_FIRST_WEEKDAY = 4  # 2016-01-01 was a Friday (0 = Monday)
 
 
 def whole_days(series, valid=None):
@@ -158,15 +176,78 @@ def build(datasets, out_dir, seed):
         json.dump(manifest, file, indent=1)
 
 
+def build_simbench(datasets, out_dir):
+    folder = datasets / "SimBench"
+    load_cols = [f"{name}_pload" for name in SIMBENCH_LOADS.values()]
+    loads = pd.read_csv(folder / "LoadProfile.csv", sep=";", usecols=load_cols)[load_cols]
+    res = pd.read_csv(folder / "RESProfile.csv", sep=";", usecols=[SIMBENCH_PV, SIMBENCH_WIND])
+    # Rows are used by position: the time column is in local time, so the DST
+    # changes show up as a repeated and a missing label, not as missing data.
+    if len(loads) != len(res) or len(loads) % STEPS_PER_DAY or loads.isna().any().any() \
+            or res.isna().any().any():
+        raise ValueError("SimBench profiles must be complete days with no missing values")
+    n_days = len(loads) // STEPS_PER_DAY
+    days = {s: [d for d in range(n_days) if SIMBENCH_WEEK_SPLIT.get((d // 7) % 7, "train") == s]
+            for s in SPLITS}
+    rows = {s: np.concatenate([np.arange(d * STEPS_PER_DAY, (d + 1) * STEPS_PER_DAY)
+                               for d in days[s]]) for s in SPLITS}
+
+    manifest = {"source": "SimBench 1.6.3, 1-complete_data-mixed-all-0-sw (Meinecke et al., "
+                          "Energies 13(12), 2020)",
+                "files": [str(folder / "LoadProfile.csv"), str(folder / "RESProfile.csv")],
+                "week_split": {"rule": "week = day // 7; week % 7 == 3 -> validation, "
+                                       "== 6 -> test, else train"},
+                "devices": {}, "splits": {}}
+    load_mw = []
+    for (dev_id, name), col in zip(SIMBENCH_LOADS.items(), load_cols):
+        peak_mw = LOADS[dev_id][1]
+        values = loads[col].to_numpy(dtype=np.float64)
+        scale = peak_mw / np.percentile(values[rows["train"]], 99)
+        load_mw.append(-np.minimum(values * scale, peak_mw))
+        manifest["devices"][f"load:{dev_id}"] = {"column": col, "peak_mw": peak_mw,
+                                                 "scale_to_mw": scale}
+    gen_mw = []
+    for dev_id, col, rated_mw in ((PV_DEVICE, SIMBENCH_PV, PV_MW),
+                                  (WIND_DEVICE, SIMBENCH_WIND, WIND_MW)):
+        gen_mw.append(res[col].to_numpy(dtype=np.float64).clip(0.0, 1.0) * rated_mw)
+        manifest["devices"][f"generation:{dev_id}"] = {"column": col, "rated_mw": rated_mw}
+
+    load_ids, gen_ids = sorted(SIMBENCH_LOADS), [PV_DEVICE, WIND_DEVICE]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for s in SPLITS:
+        path = out_dir / f"profiles_{s}.npz"
+        load_p = np.stack(load_mw, axis=1)[rows[s]]
+        gen_p = np.stack(gen_mw, axis=1)[rows[s]]
+        # The full year and the row of each split step in it let the MPC forecasts
+        # look at the real calendar past (rl_agents/profiles.py ignores these keys).
+        np.savez(path, load_p_mw=load_p[None], gen_p_max_mw=gen_p[None],
+                 load_device_ids=np.array(load_ids), gen_device_ids=np.array(gen_ids),
+                 calendar_row=rows[s], calendar_load_p_mw=np.stack(load_mw, axis=1),
+                 calendar_gen_p_max_mw=np.stack(gen_mw, axis=1),
+                 weekday=(rows[s] // STEPS_PER_DAY + SIMBENCH_FIRST_WEEKDAY) % 7)
+        manifest["splits"][s] = {"file": str(path), "days": len(days[s]), "day_of_year": days[s],
+                                 "mean_load_mw": float(-load_p.sum(1).mean()),
+                                 "mean_gen_available_mw": float(gen_p.sum(1).mean())}
+        print(f"{s}: {len(days[s])} days -> {path}")
+
+    with (out_dir / "profiles.manifest.json").open("w") as file:
+        json.dump(manifest, file, indent=1)
+
+
 def main():
     root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source", choices=("dei", "simbench"), default="dei")
     parser.add_argument("--datasets", type=Path, default=root / "Datasets")
-    parser.add_argument("--out", type=Path, default=root / "Datasets" / "processed")
+    parser.add_argument("--out", type=Path, default=None,
+                        help="default: Datasets/processed (dei), Datasets/processed_simbench")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-    build(args.datasets, args.out, args.seed)
+    if args.source == "simbench":
+        build_simbench(args.datasets, args.out or root / "Datasets" / "processed_simbench")
+    else:
+        build(args.datasets, args.out or root / "Datasets" / "processed", args.seed)
 
 
 if __name__ == "__main__":

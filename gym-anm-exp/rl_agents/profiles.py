@@ -21,6 +21,7 @@ class ProfileBank:
     load_device_ids: tuple
     gen_device_ids: tuple
     source: str = "provider"
+    weekday: np.ndarray | None = None  # day of the week (0 = Monday) of each timestep
 
 
 def _resolve_file(path, split):
@@ -77,6 +78,7 @@ def _from_npz(path):
             "gen_p_max_mw": archive["gen_p_max_mw"],
             "load_device_ids": archive["load_device_ids"] if "load_device_ids" in archive else None,
             "gen_device_ids": archive["gen_device_ids"] if "gen_device_ids" in archive else None,
+            "weekday": archive["weekday"] if "weekday" in archive else None,
         }
 
 
@@ -188,7 +190,12 @@ def load_profile_bank(env, *, profile_file=None, profile_provider=None,
         raise ValueError("Gym-ANM load injections must be non-positive MW values.")
     if np.any(generation < -1e-9):
         raise ValueError("Maximum generation profiles must be non-negative MW values.")
-    return ProfileBank(loads, generation, load_ids, gen_ids, source)
+    weekday = raw.get("weekday")
+    if weekday is not None:
+        weekday = np.asarray(weekday, dtype=np.int64)
+        if weekday.shape != (loads.shape[1],) or np.any((weekday < 0) | (weekday > 6)):
+            raise ValueError(f"weekday must hold one value in 0..6 per timestep; got shape {weekday.shape}.")
+    return ProfileBank(loads, generation, load_ids, gen_ids, source, weekday)
 
 
 def _time_of_day_steps(base):

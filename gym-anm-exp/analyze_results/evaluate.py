@@ -58,8 +58,23 @@ def read_run_hyperparameters(run_path):
     return params
 from rl_agents.wrappers import (
     TimeLimitWrapper, NormalizeActionWrapper, BatteryClipWrapper,
-    PFETerminateWrapper, LagrangianWrapper, ForecastObsWrapper,
+    PFETerminateWrapper, LagrangianWrapper, ForecastObsWrapper, TimeFeatureObsWrapper,
 )
+
+
+class BranchLoadingWrapper(gym.Wrapper):
+    """Sample branch loading before the vector environment resets a done episode."""
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        position = getattr(self.unwrapped, "_external_profile_position", None)
+        info["eval_profile_t"] = -1 if position is None else int(position[1])
+        info["eval_branch_loading"] = {
+            key: abs(branch.s_apparent_max) / branch.rate
+            for key, branch in self.unwrapped.simulator.branches.items()
+            if np.isfinite(branch.rate) and branch.rate > 0
+        }
+        return obs, reward, terminated, truncated, info
 
 
 def make_eval_env(env_id, max_ep_length, env_config,
@@ -74,7 +89,8 @@ def make_eval_env(env_id, max_ep_length, env_config,
                   pfe_penalty: float = PFE_TERMINATE_PENALTY,
                   pfe_lambda_steps: float = PFE_LAMBDA_STEPS,
                   forecast_horizon: int = FORECAST_HORIZON_STEPS,
-                  battery_clip_penalty: float = BATTERY_CLIP_PENALTY):
+                  battery_clip_penalty: float = BATTERY_CLIP_PENALTY,
+                  time_features: bool = False):
     """Build an eval env, optionally reproducing the frozen training reward."""
     def _init():
         env = make_env_with_profile_seed(
@@ -93,6 +109,8 @@ def make_eval_env(env_id, max_ep_length, env_config,
         env = BatteryClipWrapper(env, clip_penalty_weight=battery_clip_penalty if reproduce_lagrangian else 0.0)
         if forecast_horizon > 0:
             env = ForecastObsWrapper(env, horizon_steps=forecast_horizon)
+        if time_features:
+            env = TimeFeatureObsWrapper(env)
         if reproduce_lagrangian:
             env = LagrangianWrapper(
                 env,
@@ -109,7 +127,7 @@ def make_eval_env(env_id, max_ep_length, env_config,
             penalty=pfe_penalty,
             lambda_steps=pfe_lambda_steps if reproduce_lagrangian else 0.0,
         )
-        return env
+        return BranchLoadingWrapper(env)
     return _init
 
 
@@ -192,6 +210,7 @@ def evaluate_agent(run_path, algo_class, n_episodes, gamma, seed=42,
         pfe_lambda_steps=saved_float("PFE_LAMBDA_STEPS", PFE_LAMBDA_STEPS),
         forecast_horizon=int(saved_float("FORECAST_HORIZON_STEPS", FORECAST_HORIZON_STEPS)),
         battery_clip_penalty=float(env_config["BATTERY_CLIP_PENALTY"]),
+        time_features=hp.get("TIME_FEATURES", "False").lower() == "true",
     )])
 
     if os.path.exists(vec_env_path):
@@ -217,6 +236,13 @@ def evaluate_agent(run_path, algo_class, n_episodes, gamma, seed=42,
 def run_episodes(env, policy, n_episodes, gamma, seed, has_lambda=False):
     """Run `policy(obs, state) -> (action, state)` on a 1-env VecEnv and collect metrics."""
     episodes = []
+    base = env
+    while hasattr(base, "venv"):
+        base = base.venv
+    base = base.envs[0].unwrapped
+
+    branch_keys = tuple(key for key, branch in sorted(base.simulator.branches.items())
+                        if np.isfinite(branch.rate) and branch.rate > 0)
 
     for ep in range(n_episodes):
         # VecEnv.seed() schedules the seed for the next reset. Offset it per
@@ -241,6 +267,7 @@ def run_episodes(env, policy, n_episodes, gamma, seed, has_lambda=False):
         any_violation_steps = 0
         branch_overload_steps = 0
         pfe_nonconverged = 0
+        pfe_fallbacks = 0
 
         # Continuous metrics
         battery_soc_list = []
@@ -262,11 +289,15 @@ def run_episodes(env, policy, n_episodes, gamma, seed, has_lambda=False):
         v_constraint_cost_list = []  # normalized costs consumed by the wrappers
         p_constraint_cost_list = []
         q_constraint_cost_list = []
+        # Per-step series saved to steps.npz (severity ranking, exchanged power).
+        step_series = {"profile_t": [], "slack_p_mw": [], "branch_loading_max": [],
+                       "v_violation_pu": [], "q_violation_pu": [], "branch_loading": []}
 
         while not done:
             action, state = policy(obs, state)
             obs, reward, dones, infos = env.step(action)
             info = infos[0]
+            step_series["profile_t"].append(info["eval_profile_t"])
             training_r = float(reward[0])
             raw_r = float(info.get("reward_base_anm", training_r))
 
@@ -311,6 +342,14 @@ def run_episodes(env, policy, n_episodes, gamma, seed, has_lambda=False):
             if max(v_magnitude, p_magnitude, q_violation_magnitude) > 1e-6:
                 any_violation_steps += 1
 
+            step_series["slack_p_mw"].append(float(info.get(
+                "objective/slack_p_mw", base.simulator.devices[0].p * base.simulator.baseMVA)))
+            loading = [info["eval_branch_loading"][key] for key in branch_keys]
+            step_series["branch_loading"].append(loading)
+            step_series["branch_loading_max"].append(max(loading, default=0.0))
+            step_series["v_violation_pu"].append(v_magnitude)
+            step_series["q_violation_pu"].append(q_violation_magnitude)
+
             # Branch overload
             br_over = float(info.get("constraint/branch_overload_pu_max", 0.0))
             if br_over > 1e-6:
@@ -320,6 +359,8 @@ def run_episodes(env, policy, n_episodes, gamma, seed, has_lambda=False):
             # PFE
             if info.get("pfe_terminated", False):
                 pfe_nonconverged += 1
+            if info.get("pfe_fallback", False):
+                pfe_fallbacks += 1
 
             # Objective components
             battery_soc_list.append(info.get("objective/battery_soc_mwh", 0.0))
@@ -362,6 +403,7 @@ def run_episodes(env, policy, n_episodes, gamma, seed, has_lambda=False):
             "any_violation_steps": any_violation_steps,
             "branch_overload_steps": branch_overload_steps,
             "pfe_nonconverged": pfe_nonconverged,
+            "pfe_fallbacks": pfe_fallbacks,
             # Violation fractions
             "v_violation_frac": v_violation_steps / ep_steps,
             "p_violation_frac": p_violation_steps / ep_steps,
@@ -401,6 +443,8 @@ def run_episodes(env, policy, n_episodes, gamma, seed, has_lambda=False):
             "p_constraint_cost_max": float(np.max(p_constraint_cost_list)),
             "q_constraint_cost_mean": float(np.mean(q_constraint_cost_list)),
             "q_constraint_cost_max": float(np.max(q_constraint_cost_list)),
+            "_steps": {k: np.asarray(v) for k, v in step_series.items()},
+            "_branch_ids": np.asarray([str(key) for key in branch_keys], dtype=str),
         }
         episodes.append(ep_data)
 
@@ -502,6 +546,17 @@ def save_results(episodes, run_path, label=""):
     out_dir = os.path.join(run_path, "evaluation")
     os.makedirs(out_dir, exist_ok=True)
     out_file = os.path.join(out_dir, "eval_results.json")
+    steps = [e.pop("_steps") for e in episodes if "_steps" in e]
+    branch_ids = [e.pop("_branch_ids") for e in episodes if "_branch_ids" in e]
+    if steps:
+        if branch_ids and not all(np.array_equal(ids, branch_ids[0]) for ids in branch_ids):
+            raise ValueError("Branch identifiers changed between episodes")
+        np.savez_compressed(
+            os.path.join(out_dir, "steps.npz"),
+            episode=np.concatenate([np.full(len(s["slack_p_mw"]), i) for i, s in enumerate(steps)]),
+            **({"branch_ids": branch_ids[0]} if branch_ids else {}),
+            **{k: np.concatenate([s[k] for s in steps]) for k in steps[0]},
+        )
 
     output = {
         "run_path": run_path,

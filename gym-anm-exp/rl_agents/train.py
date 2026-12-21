@@ -58,6 +58,7 @@ from .hyperparameters import (
     CLIP_OBS,
     CLIP_REWARD,
     FORECAST_HORIZON_STEPS,
+    TIME_FEATURES,
     PFE_TERMINATE_PENALTY,
     PFE_LAMBDA_STEPS,
     LAMBDA_MAX,
@@ -67,6 +68,7 @@ from .hyperparameters import (
     PID_KP,
     PID_KI,
     PID_KD,
+    PID_D_EMA,
     LAMBDA_UPDATE_STEPS,
     PFE_HORIZON_PENALTY,
 )
@@ -92,6 +94,7 @@ from .wrappers import (
     BatteryClipWrapper,
     PFETerminateWrapper,
     ForecastObsWrapper,
+    TimeFeatureObsWrapper,
 )
 from .lambda_sync_callback import LambdaSyncCallback
 from .exploration_callbacks import BatteryExplorationCallback
@@ -136,6 +139,7 @@ def _make_train_env_factory(
     profile_provider=None,
     profile_split="train",
     pid_gains=None,
+    time_features=False,
 ):
     """
     Factory that creates a training environment for each parallel rank.
@@ -159,6 +163,8 @@ def _make_train_env_factory(
 
             if forecast_horizon and forecast_horizon > 0:
                 env = ForecastObsWrapper(env, horizon_steps=forecast_horizon)
+            if time_features:
+                env = TimeFeatureObsWrapper(env)
 
             if use_lagrangian:
                 effective_lr = 0.0 if (n_envs > 1) else lambda_lr
@@ -173,6 +179,7 @@ def _make_train_env_factory(
                     peak_weight=peak_weight,
                     lambda_max=lambda_max,
                     pid_gains=pid_gains,
+                    pid_d_ema=PID_D_EMA,
                     update_every=LAMBDA_UPDATE_STEPS,
                 )
             elif use_bcp_reward:
@@ -206,6 +213,7 @@ def _make_eval_env_factory(
     profile_file=None,
     profile_provider=None,
     profile_split="validation",
+    time_features=False,
 ):
     """Factory for evaluation environments – uses a different profile seed."""
     def make_env(rank: int):
@@ -224,6 +232,8 @@ def _make_eval_env_factory(
             env = BatteryClipWrapper(env, clip_penalty_weight=0.0)
             if forecast_horizon and forecast_horizon > 0:
                 env = ForecastObsWrapper(env, horizon_steps=forecast_horizon)
+            if time_features:
+                env = TimeFeatureObsWrapper(env)
             env = PFETerminateWrapper(env, penalty=pfe_penalty)
             env = Monitor(env, os.path.join(monitor_dir, f"eval_{rank}.monitor.csv"))
             env.reset(seed=seed + 1000 + rank)
@@ -251,6 +261,8 @@ def main():
     print(f"Training method: {method} (ENV_ID={env_id})")
     lambda_update = "pid" if method == "lagrangian_pid" else "gradient"
     pid_gains = (PID_KP, PID_KI, PID_KD) if lambda_update == "pid" else None
+    time_features = args.time_features or TIME_FEATURES
+    w_v, w_p, w_q = args.penalty_weights or (STANDARD_PENALTY_W_V, STANDARD_PENALTY_W_P, STANDARD_PENALTY_W_Q)
 
     # Override steps from CLI 
     train_steps = int(args.steps) if args.steps is not None else _DEFAULT_TRAIN_STEPS
@@ -309,10 +321,14 @@ def main():
         except Exception as e:
             print(f"WARNING: Could not load lambda: {e}. Using defaults.")
 
+    env_config = get_training_config()
+    if args.w_slack_export is not None:
+        env_config["W_SLACK_EXPORT"] = args.w_slack_export
+
     # Save hyperparameters for this run (only if starting fresh) 
     if not continuing_training:
         save_hyperparameters(run_log_dir, {
-            **get_training_config(),
+            **env_config,
             "METHOD": method,
             "LAMBDA_UPDATE": lambda_update,
             "SEED": SEED,
@@ -336,12 +352,13 @@ def main():
             "EVAL_PROFILE_FILE": eval_profile_file,
             "EVAL_PROFILE_PROVIDER": eval_profile_provider,
             "EVAL_PROFILE_SPLIT": eval_profile_split,
+            "TIME_FEATURES": time_features,
             "PEAK_WEIGHT": PEAK_WEIGHT,
             "LAMBDA_LR": LAMBDA_LR,
             "Q_LIMIT": Q_LIMIT,
-            "STANDARD_PENALTY_W_V": STANDARD_PENALTY_W_V,
-            "STANDARD_PENALTY_W_P": STANDARD_PENALTY_W_P,
-            "STANDARD_PENALTY_W_Q": STANDARD_PENALTY_W_Q,
+            "STANDARD_PENALTY_W_V": w_v,
+            "STANDARD_PENALTY_W_P": w_p,
+            "STANDARD_PENALTY_W_Q": w_q,
         })
 
     # Set random seed 
@@ -349,7 +366,6 @@ def main():
 
     # Build environment factories 
     monitor_dir = make_monitor_session(run_log_dir)
-    env_config = get_training_config()
     train_factory = _make_train_env_factory(
         env_id=env_id,
         monitor_dir=monitor_dir,
@@ -362,9 +378,9 @@ def main():
         v_tolerance=V_TOLERANCE,
         pq_limit=PQ_LIMIT,
         q_limit=Q_LIMIT,
-        w_v=STANDARD_PENALTY_W_V,
-        w_p=STANDARD_PENALTY_W_P,
-        w_q=STANDARD_PENALTY_W_Q,
+        w_v=w_v,
+        w_p=w_p,
+        w_q=w_q,
         n_envs=N_ENVS,
         env_config=env_config,
         battery_clip_penalty=BATTERY_CLIP_PENALTY,
@@ -377,6 +393,7 @@ def main():
         profile_provider=profile_provider,
         profile_split=profile_split,
         pid_gains=pid_gains,
+        time_features=time_features,
     )
     eval_factory = _make_eval_env_factory(
         env_id=env_id,
@@ -389,6 +406,7 @@ def main():
         profile_file=eval_profile_file,
         profile_provider=eval_profile_provider,
         profile_split=eval_profile_split,
+        time_features=time_features,
     )
 
     print("Creating environments...")

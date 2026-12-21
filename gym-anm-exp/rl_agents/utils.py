@@ -391,6 +391,26 @@ def parse_args():
              "ANM6Easy reward. Backward-compatible alias used when --method is omitted.",
     )
 
+    parser.add_argument(
+        "--time-features",
+        action="store_true",
+        help="Append sin/cos of the time of day and of the weekday to the observation.",
+    )
+    parser.add_argument(
+        "--penalty-weights",
+        type=float,
+        nargs=3,
+        metavar=("W_V", "W_P", "W_Q"),
+        default=None,
+        help="Fixed penalty weights of --method bcp (default: STANDARD_PENALTY_W_* in hyperparameters.py).",
+    )
+    parser.add_argument(
+        "--w-slack-export",
+        type=float,
+        default=None,
+        help="Reward weight per MWh exported to the grid (default: W_SLACK_EXPORT in hyperparameters.py).",
+    )
+
     args = parser.parse_args()
     return args
 

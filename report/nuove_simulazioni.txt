@@ -1,0 +1,104 @@
+NUOVE SIMULAZIONI SU SIMBENCH (avviate il 9 dicembre 2026)
+=========================================================
+
+Contesto
+--------
+Nella campagna precedente (campagna 7, 500k passi) sono emersi tre problemi:
+
+  1. I metodi Lagrangiani non avevano ancora raggiunto la convergenza: in
+     training il costo sulle linee c_P valeva ancora circa 1.0 contro un
+     limite di 0.5, e lambda_P continuava a crescere fino quasi al tetto
+     LAMBDA_MAX = 10.
+  2. L'agente conosce l'ora del giorno ma non il giorno della settimana,
+     mentre l'MPC piu' efficace sfrutta proprio i giorni precedenti.
+  3. Il confronto con PPO standard non era equo: PPO usava il reward
+     originale di gym-anm, i Lagrangiani un obiettivo energetico diverso.
+
+Le nuove simulazioni sono state progettate per rispondere a ciascuno di
+questi punti separatamente.
+
+Configurazione comune
+---------------------
+  - dataset SimBench (train per l'addestramento, test per il confronto);
+  - 2 milioni di passi per run (4 volte la campagna 7);
+  - 5 seed per ogni variante (1, 12, 123, 1234, 12345);
+  - LAMBDA_MAX = 20 (prima 10) e PID_KP = 0.3 (prima 1.0), affinche' lambda
+    non resti bloccato al valore massimo.
+
+Le simulazioni
+--------------
+
+A) Training piu' lungo  (job 5334605, pilot8_simbench)
+   Metodi: Lagrangiano a gradiente, Lagrangiano PID, piu' una run di PPO
+   originale.
+   Domanda: i Lagrangiani rispettano il vincolo e si avvicinano all'MPC se
+   addestrati piu' a lungo?
+   Confronto: A contro la campagna 7.
+
+B) Informazione temporale  (job 5334606, pilot8_simbench_tf)
+   Uguale ad A, ma l'osservazione contiene anche l'ora e il giorno della
+   settimana codificati con seno e coseno.
+   Domanda: conoscere il giorno della settimana aiuta l'agente, come accade
+   per le previsioni dell'MPC?
+   Confronto: B contro A (unica differenza: l'osservazione).
+
+C) PPO con penalita' fissa, pesi (1, 1, 1)  (job 5334749, pilot8_bcp_w1)
+   PPO sullo stesso ambiente e con lo stesso obiettivo energetico dei
+   Lagrangiani; i vincoli entrano nel reward con un peso fisso pari a 1.
+   Domanda: serve davvero un lambda adattivo, o basta una penalita' fissa
+   scelta senza taratura?
+   Confronto: C contro A.
+
+D) PPO con penalita' fissa, pesi (0, 9, 1)  (job 5334772, pilot8_bcp_wlam)
+   Come C, ma con i pesi pari ai valori a cui lambda converge nel metodo a
+   gradiente (circa 0, 9, 1).
+   Domanda: un PPO con la penalita' gia' "giusta" fin dall'inizio fa meglio
+   o peggio del Lagrangiano, che deve trovarla durante il training?
+   Confronto: D contro A e C.
+
+In sintesi:
+  - A dimostra se i risultati deboli dipendevano dal training troppo corto;
+  - B dimostra se l'informazione temporale e' utile all'agente;
+  - C e D dimostrano quanto vale l'adattamento automatico di lambda rispetto
+    a una penalita' fissa, a parita' di ambiente e di obiettivo.
+
+Ripetizione sul dataset DEI
+---------------------------
+Per avere un confronto diretto tra i due dataset, le simulazioni A, C e D
+sono state ripetute anche sui profili DEI (carichi DEI, fotovoltaico PVGIS,
+eolico T1), con la stessa configurazione e gli stessi pesi:
+  - A sul DEI: job 5335829 (pilot8_dei);
+  - C sul DEI: job 5335830 (pilot8_dei_bcp_w1), pesi (1, 1, 1);
+  - D sul DEI: job 5335831 (pilot8_dei_bcp_wlam), pesi (0, 9, 1), coerenti
+    anche con i lambda finali della campagna 6 sul DEI (circa 0, 9.8, 1).
+La simulazione B non e' ripetibile sul DEI: ogni nodo di carico, il
+fotovoltaico e l'eolico provengono da date diverse, per cui non esiste un
+giorno della settimana coerente.
+Domanda: le conclusioni ottenute su SimBench valgono anche sul DEI?
+
+Come verranno valutate
+----------------------
+Tutte le run saranno valutate sul test del proprio dataset nelle stesse condizioni
+dell'MPC (5 episodi da 3000 passi, seed 42, seed dei profili 456).
+Si riporteranno tre metriche:
+  - reward di gym-anm (lo stesso usato per l'MPC), che penalizza molto le
+    violazioni;
+  - costo energetico (generazione tagliata + importazione dalla rete);
+  - costo medio sulle linee c_P, da confrontare con il limite 0.5.
+Le tre metriche vanno lette insieme: i Lagrangiani ottimizzano l'energia
+rispettando il limite, mentre il reward di gym-anm premia chi viola meno.
+
+Riferimenti per il confronto (test SimBench, campagna 7 e MPC)
+---------------------------------------------------------------
+  Metodo                          Reward    c_P
+  MPC con previsioni perfette     -858      0.21
+  MPC realistico (ultimi 7 gg)    -1653     0.33
+  Lagrangiano gradiente (500k)    -2001     0.44
+  Lagrangiano PID (500k)          -2297     0.49
+  PPO originale (500k)            -68856    7.73
+
+Tempi
+-----
+Tutte le run sono in esecuzione dal 9 dicembre; la fine e' prevista tra le
+2 e le 5 del 10 dicembre 2026 per SimBench e verso le 7-9 dello stesso
+giorno per il DEI.

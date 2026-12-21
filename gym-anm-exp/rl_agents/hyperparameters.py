@@ -81,19 +81,20 @@ BCP_SOC_HIGH = 0.8
 
 # Lagrangian parameters
 LAMBDA_LR = 0.01 # learning rate for dual variables
-PEAK_WEIGHT = 0.2 # weight given to peak cost in lambda update (0 = average only)
-LAMBDA_MAX = 10.0 # maximum allowed lambda value
+PEAK_WEIGHT = 0.0 # weight given to peak cost in lambda update (0 = average only); 0.2 made the limit unreachable
+LAMBDA_MAX = 20.0 # maximum allowed lambda value; 10 was reached by lambda_p on SimBench
 LAMBDA_INIT_V = 0.5 # initial lambda for new runs / resumes without a saved lambda
 LAMBDA_INIT_P = 3.5
 LAMBDA_INIT_Q = 0.5
-LAMBDA_UPDATE_STEPS = 2048 # update lambda every N training steps (0 = at every episode end, as before)
+LAMBDA_UPDATE_STEPS = 2048 # update lambda every N training steps (0 = at every episode end)
 LAMBDA_UPDATE = "gradient" # "gradient" or "pid"; set by --method lagrangian / lagrangian_pid
 
-# PID Lagrangian gains (Stooke et al., 2020), applied once per episode to the
+# PID Lagrangian gains (Stooke et al., 2020), applied at every lambda update to the
 # same error (effective cost - limit) used by the gradient update.
-PID_KP = 0.1
+PID_KP = 0.3 # 1.0 saturated lambda at LAMBDA_MAX = 10 from the start on SimBench; 0.1 made it negligible
 PID_KI = 0.01 # the integral term alone is the gradient update with LAMBDA_LR = PID_KI
 PID_KD = 0.05
+PID_D_EMA = 0.1 # smoothing of the cost used by the derivative term (1 = no smoothing)
 
 # Fixed penalty weights for StandardPenaltyWrapper
 # Used when USE_LAGRANGIAN=False and/or --bcp-reward is active.
@@ -114,14 +115,16 @@ PPO_ENT_COEF     = 0.01
 NORM_OBS = True
 NORM_REWARD = True
 CLIP_OBS = 10.0
-CLIP_REWARD = 1000.0 # high so the PFE crash penalty is not clipped (was 50)
+CLIP_REWARD = 50.0
 
 # Auxiliary wrappers
 BATTERY_CLIP_PENALTY = 10.0 # training penalty per unit of clipped battery action (0 in evaluation)
 FORECAST_HORIZON_STEPS = 0 # number of future steps to append (0 = disabled)
+TIME_FEATURES = False # append sin/cos of time of day and weekday (needs profiles with a weekday); CLI --time-features
 PFE_TERMINATE_PENALTY = 50.0 # base penalty for PFE non‑convergence
 PFE_LAMBDA_STEPS = 200.0 # extra penalty scaling when Lagrangian is active
-PFE_HORIZON_PENALTY = True # crash costs at least the worst step cost over the discounted horizon
+PFE_FALLBACK = True # a diverging action is replaced by a neutral one (penalized) instead of ending the episode
+PFE_HORIZON_PENALTY = False # crash costs at least the worst step cost over the discounted horizon
 
 # BCP‑reward mode (energy‑only base reward with fixed weights)
 USE_BCP_REWARD = False # overridable via CLI --bcp-reward

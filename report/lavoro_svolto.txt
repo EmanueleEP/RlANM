@@ -1,0 +1,265 @@
+RIEPILOGO DEL LAVORO SVOLTO (aggiornato al 9 dicembre 2026)
+Tesi: Safe RL per la gestione attiva della rete (ANM6, gym-anm)
+Metodi confrontati: MPC, PPO, PPO Lagrangiano con aggiornamento a gradiente, PPO Lagrangiano con aggiornamento PID
+
+======================================================================
+1. NUOVO DATASET DI PROFILI: SIMBENCH
+======================================================================
+
+Motivazione. I profili DEI combinano carichi, fotovoltaico ed eolico provenienti
+da fonti e anni differenti, estratti giorno per giorno in modo indipendente:
+le correlazioni tra meteo e consumi non sono quindi preservate e il bilancio
+tra carico e generazione non e' garantito. Si e' pertanto adottato un dataset
+di riferimento accademico.
+
+Dataset. SimBench 1.6.3, insieme 1-complete_data-mixed-all-0-sw
+(Meinecke et al., "SimBench - A Benchmark Dataset of Electric Power Systems
+to Compare Innovative Solutions Based on Power Flow Analysis", Energies 13(12),
+2020). Il dataset contiene un anno (2016) di profili a 15 minuti di carico,
+fotovoltaico ed eolico sugli stessi istanti temporali.
+
+Associazione ai dispositivi ANM6:
+  - casa (bus 3, 10 MW)        -> profilo di carico lv_urban6
+  - fabbrica (bus 4, 30 MW)    -> profilo di carico G3-A
+  - carico al bus 5 (30 MW)    -> profilo di carico mv_comm
+  - fotovoltaico (30 MW)       -> PV3, scalato alla potenza nominale
+  - eolico (50 MW)             -> WP4, scalato alla potenza nominale
+I carichi sono stati scalati in modo che il 99-esimo percentile del train
+coincida con la potenza massima del dispositivo.
+
+Suddivisione. Le settimane sono state alternate tra gli split (settimana % 7
+== 3 -> validation, == 6 -> test, altrimenti train), in modo che ogni split
+copra tutte le stagioni: 266 giorni di train, 51 di validation, 49 di test.
+Le righe sono usate per posizione, poiche' la colonna temporale e' in ora
+locale e il cambio dell'ora legale compare come etichetta ripetuta o mancante.
+
+Caratteristiche del problema ottenuto (costo medio di linea c_P con l'azione
+neutra, limite 0.5): ANM6Easy 2.22; DEI train 1.22 / test 1.64; SimBench
+train 0.79 / validation 0.57 / test 0.59. Su SimBench i sovraccarichi sono
+dovuti all'importazione (linee (2,5), (1,2), (0,1)) e la batteria al bus 5
+costituisce la principale leva di controllo.
+
+File:
+  - gym-anm-exp/data_pipeline/build_profiles.py: opzione --source simbench
+  - Datasets/SimBench/{LoadProfile,RESProfile}.csv (dati grezzi)
+  - Datasets/processed_simbench/profiles_{train,validation,test}.npz e
+    profiles.manifest.json (copiati anche sul cluster)
+
+======================================================================
+2. PREVISIONI REALISTICHE PER L'MPC (richiesta dei docenti)
+======================================================================
+
+In precedenza l'MPC disponeva di previsioni perfette (oracolo) oppure costanti.
+Sono state introdotte previsioni basate esclusivamente sui dati passati, con
+un controllo esplicito che impedisce l'uso di valori futuri:
+  - window H:  media degli ultimi H passi da 15 minuti, ripetuta sull'orizzonte
+               (H = 1 coincide con la previsione costante; H = 96 = un giorno);
+  - daily D:   media dello stesso quarto d'ora nei D giorni precedenti;
+  - weekday D: media dello stesso quarto d'ora e dello stesso giorno della
+               settimana nelle D settimane precedenti;
+  - --quantize K: arrotondamento della previsione a K livelli equispaziati su
+               [0, picco], con i picchi ricavati dal train (previsione di tipo
+               "bollettino meteo").
+L'errore medio assoluto della previsione (MAE, in MW) viene salvato con i
+risultati.
+
+File: gym-anm-exp/mpc_policies/evaluate_mpc.py (classe MPCAgentForecast,
+opzioni --window, --days, --quantize).
+
+======================================================================
+3. STUDIO DELL'MPC AL VARIARE DELLA FINESTRA E DELLA PREVISIONE
+======================================================================
+
+Valutazione sul test (5 episodi da 3000 passi, seed 42, seed dei profili 456),
+orizzonte N = 32, su entrambi i dataset. Varianti: perfect, constant,
+window H = 2..96, daily D = 1..7, weekday D = 1..4, perfect con K = 3, 5, 10,
+daily D = 3 con K = 3, 5, 10.
+
+Risultati principali (reward / c_P):
+
+  Variante              DEI              SimBench
+  perfect               -1136 / 0.23     -858 / 0.21
+  constant              -1357 / 0.27     -1728 / 0.35
+  window H = 96         -1653            circa -2030
+  daily D = 7           -1665            -1653 / 0.33 (migliore realistica)
+  weekday D = 4         -1700            -1683 / 0.32
+  perfect K = 10        -1268            -1073
+  perfect K = 5         -1505            -1412
+  perfect K = 3         -2061            -2403
+  daily D = 3, K = 3    -1778            -3142 / 0.53
+
+Osservazioni:
+  - la media su finestra peggiora all'aumentare di H, poiche' appiattisce il
+    profilo giornaliero;
+  - le previsioni basate sui giorni precedenti migliorano con D e su SimBench,
+    dove i dati sono coerenti nel tempo, risultano le migliori tra quelle
+    realistiche;
+  - la quantizzazione e' tollerabile con 10 livelli, mentre con 3 livelli
+    degrada fortemente le prestazioni;
+  - con 5 episodi la deviazione standard e' dell'ordine di 300, per cui
+    differenze inferiori a circa 100 non sono significative.
+
+File: report/mpc_sweep.py, report/figure/mpc_sweep.{pdf,png};
+risultati in gym-anm-exp/results/mpc/{real_profiles,simbench_profiles}/.
+
+======================================================================
+4. VERIFICHE SUL CODICE
+======================================================================
+
+Split di valutazione. Tutti i confronti tra MPC e RL sui profili reali sono
+stati condotti sullo split di test, con gli stessi seed (42 e 456).
+
+Variabile temporale. Si e' verificato che l'agente osservi l'ora del giorno
+come indice intero in [0, 95] (96 intervalli da 15 minuti), come ultimo
+elemento dell'osservazione (dimensione 18), sia in gym_anm:ANM6Easy-v0 (PPO)
+sia in Custom_ANM6Easy-v0 (metodi Lagrangiani). L'indice e' allineato alla
+riga del profilo (riga % 96) e torna a 0 a mezzanotte. L'agente non dispone
+invece del giorno della settimana, e la codifica intera pone 23:45 e 00:00
+agli estremi opposti dell'intervallo.
+
+======================================================================
+5. CAMPAGNA RL 7 SU SIMBENCH (pilot7_simbench)
+======================================================================
+
+Configurazione: 500k passi, LAMBDA_MAX = 10, LAMBDA_UPDATE_STEPS = 2048,
+PID_KP = 1.0, PFE_FALLBACK = True; seed 1, 12, 123 per PPO, Lagrangiano a
+gradiente e Lagrangiano PID (job 5331233, 9 run). La run PPO con seed 123 si
+e' interrotta dopo circa 17k passi per un errore nel calcolo del load flow
+(matrice singolare); la cartella e' stata rinominata in
+seed_123_failed_5331233.
+
+Risultati sul test SimBench (5 episodi, stesse condizioni dell'MPC):
+
+  Metodo                        Reward     Violazioni   c_P medio
+  MPC perfect                   -858       28%          0.21
+  MPC daily D = 7               -1653      -            0.33
+  MPC constant                  -1728      39%          0.35
+  Lagrangiano gradiente (3)     -2099      40%          0.47
+  Lagrangiano PID (3)           -2515      44%          0.53
+  PPO originale (2)             -62599     100%         7.38
+
+Per seed (reward / c_P):
+  gradiente: -2565 / 0.57, -1322 / 0.28, -2409 / 0.55
+  PID:       -3176 / 0.66, -2323 / 0.47, -2047 / 0.47
+  PPO:       -61443 / 7.14, -63754 / 7.62
+
+Analisi:
+  - Su SimBench il metodo a gradiente rispetta in media il vincolo sul test e
+    supera il PID, a differenza di quanto osservato sui profili DEI; entrambi
+    restano inferiori all'MPC realistico. Il seed 12 del gradiente supera
+    tutte le varianti realistiche dell'MPC.
+  - PPO originale fallisce completamente. Si e' verificato che non si tratta
+    di un errore di valutazione: sul proprio ambiente di training il reward e'
+    il medesimo (circa -61k). La politica produce una potenza reattiva molto
+    elevata (circa 70 600 MVArh contro circa 8 000 del gradiente), che
+    sovraccarica le linee in ogni passo; senza vincoli espliciti PPO non
+    individua una politica sicura in 500k passi.
+  - Le run Lagrangiane non hanno raggiunto la convergenza: lambda_P cresce
+    per tutto il training fino a 8.8-9.4, prossimo al limite di 10; il costo
+    c_P in training vale ancora circa 1.0 a 500k passi (il doppio del limite)
+    e c_Q circa 0.17 contro un limite di 0.1. Con PID_KP = 1.0 il PID porta
+    lambda_P al limite di 10 fin dall'inizio, comportandosi per circa 100k
+    passi come una penalita' fissa. La forte variabilita' tra seed e'
+    coerente con questa mancata convergenza.
+
+Seed aggiuntivi. Con il job 5332046 (stessa configurazione) sono stati
+eseguiti i seed 1234 e 12345 per i tre metodi e ripetuta la run PPO con seed
+123, completata senza errori. Risultati sul test con 5 seed per metodo:
+
+  Metodo                        Reward     Violazioni   c_P medio
+  Lagrangiano gradiente (5)     -2001      40%          0.44
+  Lagrangiano PID (5)           -2297      43%          0.49
+  PPO originale (5)             -68856     100%         7.73
+
+Per seed (reward / c_P), seed 1234 e 12345:
+  gradiente: -1489 / 0.34, -2220 / 0.48
+  PID:       -1651 / 0.36, -2290 / 0.48
+  PPO:       -98861 / 9.62, -66290 / 6.81 (seed 123 ripetuto: -53933 / 7.48)
+
+Con 5 seed entrambi i metodi Lagrangiani rispettano in media il vincolo sul
+test; il gradiente resta preferibile al PID, ma la dispersione tra seed
+(reward da -1322 a -3176) e' superiore alla differenza tra i due metodi.
+PPO originale fallisce con tutti i seed.
+
+File: gym-anm-exp/results/pilot7/simbench_profiles/; i risultati RL sono
+stati aggiunti a report/mpc_sweep.py (PPO solo in tabella, poiche' fuori
+scala nella figura).
+
+======================================================================
+6. PREPARAZIONE DELLA CAMPAGNA 8
+======================================================================
+
+Stato: campagna inviata il 9 dicembre 2026 (job 5334605 per la variante A,
+con 5 seed per gradiente e PID e una run PPO con seed 1; job 5334606 per la
+variante B, con 5 seed per gradiente e PID). Durata stimata di circa 20 ore
+per run.
+
+Obiettivo: separare l'effetto della durata del training da quello
+dell'informazione temporale, tramite due varianti eseguite in parallelo con
+la stessa configurazione:
+  - A: osservazione attuale;
+  - B: osservazione estesa con sin/cos dell'ora del giorno e del giorno della
+       settimana (4 valori aggiuntivi, osservazione di dimensione 22).
+Configurazione comune: 2M passi, LAMBDA_MAX = 20, PID_KP = 0.3.
+
+Modifiche al codice:
+  - rl_agents/hyperparameters.py: LAMBDA_MAX 10 -> 20, PID_KP 1.0 -> 0.3,
+    nuovo parametro TIME_FEATURES = False;
+  - rl_agents/wrappers.py: nuovo TimeFeatureObsWrapper;
+  - rl_agents/profiles.py: campo opzionale weekday nel ProfileBank, letto dai
+    file npz;
+  - data_pipeline/build_profiles.py: i file SimBench contengono il giorno
+    della settimana di ogni riga (il 1 gennaio 2016 era venerdi'); i dati di
+    carico e generazione sono rimasti identici;
+  - rl_agents/utils.py: opzione --time-features;
+  - rl_agents/train.py, rl_agents/continue_training.py,
+    analyze_results/evaluate.py: applicazione del wrapper quando richiesto e
+    salvataggio di TIME_FEATURES in hyperparameters.txt;
+  - train_compare_array.slurm: variabile TIME_FEATURES=1.
+
+I profili DEI non contengono un giorno della settimana coerente, poiche'
+ciascun nodo di carico e' estratto da date differenti; con --time-features il
+wrapper segnala quindi un errore sui profili DEI.
+
+Verifiche effettuate in locale: training breve, ripresa del training e
+valutazione con --time-features completati senza errori; i valori sin/cos
+corrispondono all'ora e al giorno della riga corrente; una run della
+campagna 7 rivalutata con il codice nuovo restituisce lo stesso reward di
+prima (-1124 sul primo episodio).
+
+Baseline PPO con penalita' fissa (metodo bcp). Per un confronto equo con i
+metodi Lagrangiani si e' adottato PPO sullo stesso ambiente custom e con lo
+stesso obiettivo energetico, nel quale i vincoli entrano con pesi fissi w
+anziche' con moltiplicatori adattivi (reward = energia - w . c). PPO
+originale resta solo come riferimento all'ambiente gym-anm originale, poiche'
+utilizza un reward differente. Sono state inviate due varianti (2M passi,
+5 seed ciascuna, 9 dicembre 2026):
+  - pilot8_bcp_w1 (job 5334749): w = (1, 1, 1), penalita' non tarata;
+  - pilot8_bcp_wlam (job 5334772): w = (0, 9, 1), valori arrotondati della media dei lambda
+    finali (0, 8.95, 0.94) del metodo a gradiente nella campagna 7, ovvero un Lagrangiano con
+    moltiplicatori gia' al valore di convergenza.
+Modifiche: opzione --penalty-weights in rl_agents/utils.py e
+rl_agents/train.py (pesi salvati in hyperparameters.txt); metodo bcp (task
+15-19) e variabile PENALTY_WEIGHTS in train_compare_array.slurm.
+
+Osservazione sulla metrica. Il reward di valutazione e' quello originale di
+gym-anm, -(perdite + 100 x penalita' sulle violazioni), identico per MPC e RL,
+e premia soprattutto la riduzione dei sovraccarichi. I metodi Lagrangiani
+ottimizzano invece il costo energetico con il vincolo c_P <= 0.5: sul costo
+energetico (taglio + importazione + 0.1 x esportazione, MWh) il gradiente
+ottiene circa 10 500, contro circa 15 500 dell'MPC realistico e 11 600
+dell'MPC con previsioni perfette. Conviene pertanto riportare separatamente
+costo energetico e c_P, oltre al reward di gym-anm.
+
+======================================================================
+7. ATTIVITA' RESIDUE
+======================================================================
+
+  1. Attendere il termine dei job 5334605, 5334606, 5334749 e 5334772
+     (fine stimata nella notte tra il 9 e il 10 dicembre 2026).
+  2. Valutare la campagna 8 e confrontare A con la campagna 7 (effetto della
+     durata del training) e B con A (effetto dell'informazione temporale).
+  3. Facoltativo: un secondo dataset di verifica (ad esempio OPSD Italia).
+  4. Aggiornare presentazione e tesi (Typst, template DEI) con il dataset
+     SimBench, lo studio sulle previsioni dell'MPC e i risultati RL.
+  5. Commit delle modifiche locali, a cura dell'autore.

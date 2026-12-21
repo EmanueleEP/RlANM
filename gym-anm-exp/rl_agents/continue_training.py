@@ -40,6 +40,7 @@ from .wrappers import (
     BatteryClipWrapper,
     PFETerminateWrapper,
     ForecastObsWrapper,
+    TimeFeatureObsWrapper,
 )
 from .lambda_sync_callback import LambdaSyncCallback
 from .exploration_callbacks import BatteryExplorationCallback
@@ -151,6 +152,8 @@ def main(args=None):
 
             if cfg.FORECAST_HORIZON_STEPS > 0:
                 env = ForecastObsWrapper(env, horizon_steps=cfg.FORECAST_HORIZON_STEPS)
+            if cfg.TIME_FEATURES:
+                env = TimeFeatureObsWrapper(env)
 
             if cfg.USE_LAGRANGIAN:
                 effective_lr = 0.0 if (cfg.N_ENVS > 1) else cfg.LAMBDA_LR
@@ -166,6 +169,7 @@ def main(args=None):
                     lambda_max=cfg.LAMBDA_MAX,
                     pid_gains=((cfg.PID_KP, cfg.PID_KI, cfg.PID_KD)
                                if cfg.LAMBDA_UPDATE == "pid" else None),
+                    pid_d_ema=cfg.PID_D_EMA,
                     update_every=cfg.LAMBDA_UPDATE_STEPS,
                 )
             elif cfg.USE_BCP_REWARD:
@@ -205,6 +209,8 @@ def main(args=None):
             env = BatteryClipWrapper(env, clip_penalty_weight=0.0)
             if cfg.FORECAST_HORIZON_STEPS > 0:
                 env = ForecastObsWrapper(env, horizon_steps=cfg.FORECAST_HORIZON_STEPS)
+            if cfg.TIME_FEATURES:
+                env = TimeFeatureObsWrapper(env)
             env = PFETerminateWrapper(env, penalty=cfg.PFE_TERMINATE_PENALTY)
             env = Monitor(env, os.path.join(monitor_dir, f"eval_{rank}.monitor.csv"))
             env.reset(seed=SEED + 1000 + rank)

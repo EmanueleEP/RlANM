@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=anm-seeds
-#SBATCH --array=0-14%2
+#SBATCH --array=0-19%2
 #SBATCH --output=slurm_logs/compare_%A_%a.out
 #SBATCH --error=slurm_logs/compare_%A_%a.err
 #SBATCH --partition=allgroups
@@ -15,7 +15,7 @@ TASK_ID="${SLURM_ARRAY_TASK_ID}"
 SEED_INDEX=$((TASK_ID % ${#SEEDS[@]}))
 SEED="${SEEDS[$SEED_INDEX]}"
 
-METHODS=(original lagrangian lagrangian_pid)
+METHODS=(original lagrangian lagrangian_pid bcp)
 METHOD="${METHODS[$((TASK_ID / ${#SEEDS[@]}))]}"
 
 PROJECT_DIR="/home/paseemanue/Desktop/rl_tesi/RlANM/gym-anm-exp"
@@ -31,6 +31,20 @@ PROFILE_FILE="${PROFILE_FILE:-${DEFAULT_PROFILE_FILE}}"
 PROFILE_ARGS=()
 if [[ "${PROFILE_FILE}" != "none" ]]; then
     PROFILE_ARGS=(--profile-file "${PROFILE_FILE}")
+fi
+# TIME_FEATURES=1 appends sin/cos of time of day and weekday (profiles with a weekday only).
+EXTRA_ARGS=()
+if [[ "${TIME_FEATURES:-0}" == "1" ]]; then
+    EXTRA_ARGS+=(--time-features)
+fi
+# PENALTY_WEIGHTS="W_V W_P W_Q" sets the fixed weights of the bcp method.
+if [[ -n "${PENALTY_WEIGHTS:-}" ]]; then
+    read -ra WEIGHTS <<< "${PENALTY_WEIGHTS}"
+    EXTRA_ARGS+=(--penalty-weights "${WEIGHTS[@]}")
+fi
+# W_SLACK_EXPORT sets the reward weight per MWh exported to the grid.
+if [[ -n "${W_SLACK_EXPORT:-}" ]]; then
+    EXTRA_ARGS+=(--w-slack-export "${W_SLACK_EXPORT}")
 fi
 RUN_DIR="${PROJECT_DIR}/results/${EXPERIMENT_ID}/${METHOD}/seed_${SEED}"
 
@@ -49,4 +63,5 @@ srun python -m rl_agents.train PPO \
     --eval-episodes "${EVAL_EPISODES}" \
     --step-log-every 5000 \
     --method "${METHOD}" \
-    "${PROFILE_ARGS[@]}"
+    "${PROFILE_ARGS[@]}" \
+    "${EXTRA_ARGS[@]}"
