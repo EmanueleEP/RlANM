@@ -1,4 +1,4 @@
-"""Write report/confronto_campagna8.typ with the comparison tables of campaign 8.
+"""Generate the comparison report for campaigns 8 and 9.
 
 The DEI template always adds a title page: compile with --pages 2- to drop it.
 
@@ -16,12 +16,11 @@ import numpy as np
 from branch_overload import overload_report
 
 RESULTS = Path("results")
-OUT = Path(__file__).resolve().parent / "confronto_campagna8.typ"
+OUT = Path(__file__).resolve().parent / "confronto_campagne_8_9.typ"
 FIGURE = OUT.parent / "figure" / "potenza_scambiata.pdf"
 STEPS_PER_DAY = 96
 # Line loading classes (max over lines of S/S_max - 1) for the severity ranking.
 LOADING_EDGES = (0.0, 0.05, 0.10, 0.20)
-P_LIMIT = 0.5
 DATASETS = {
     "simbench": {"mpc": "mpc/simbench_profiles", "old": "pilot7/simbench_profiles",
                  "a": "pilot8/pilot8_simbench", "noexp": "pilot9/pilot9_simbench_noexp", "b": "pilot8/pilot8_simbench_tf",
@@ -67,13 +66,15 @@ def type_table():
                                ("Lagrangiano, gradiente", f"{d['a']}/lagrangian/seed_*"),
                                ("Lagrangiano, PID", f"{d['a']}/lagrangian_pid/seed_*"),
                                ("PPO, penalità tarata (0, 9, 1)", f"{d['d']}/bcp/seed_*"),
-                               ("PPO, penalità non tarata (1, 1, 1)", f"{d['c']}/bcp/seed_*"),
-                               ("PPO originale", f"{d['a']}/original/seed_*")):
+                               ("PPO, penalità uniforme (1, 1, 1)", f"{d['c']}/bcp/seed_*"),
+                               ("PPO standard gym-anm", f"{d['a']}/original/seed_*")):
             t = type_stats(pattern)
             pm = lambda i, digits: fmt(t["mean"][i], digits) + (
                 f" ± {fmt(t['std'][i], digits)}" if t["n"] > 1 else "")
             cells = [f"{name}, {label}", fmt(t["mean"][0], 1) + " %", fmt(t["mean"][1], 1) + " %",
                      fmt(t["mean"][2], 1) + " %", pm(3, 2), pm(4, 2), pm(5, 2)]
+            if label == "PPO standard gym-anm":
+                cells[1:] = ["—"] * 6
             rows.append(", ".join(f"[{c}]" for c in cells))
     header = ("[*Metodo*], [*Tensione*], [*Linee / P*], [*Reattiva*], "
               "[*$overline(c)_V$ (≤ 1)*], [*$overline(c)_P$ (≤ 0,5)*], [*$overline(c)_Q$ (≤ 0,1)*]")
@@ -84,7 +85,7 @@ def type_table():
     {header},
     {body},
   )),
-  caption: [Violazioni per tipo (test): percentuale di passi con violazione di tensione, di potenza attiva o sovraccarico di linea, e di potenza reattiva; costi medi dei tre vincoli con i rispettivi limiti. Per l'RL media ± deviazione standard tra i 5 seed. Per i metodi Lagrangiani $overline(c)_Q$ è la frazione media della capacità reattiva utilizzata.],
+  caption: [Le prime tre colonne indicano quanto spesso si verifica ciascun tipo di violazione. Uno stesso passo può comparire in più colonne. Le ultime tre riportano i costi medi dei vincoli e le soglie di riferimento. Per i Lagrangiani, il costo di reattiva misura la frazione di capacità utilizzata.],
 )
 """
 
@@ -103,25 +104,57 @@ def severity_stats(pattern):
         over = s["branch_loading_max"] - 1.0
         edges = (-np.inf,) + LOADING_EDGES + (np.inf,)
         seeds.append([100 * np.mean((over > lo) & (over <= hi)) for lo, hi in zip(edges[:-1], edges[1:])]
-                     + [100 * np.mean(s["v_violation_pu"] > 1e-6), 100 * over.max()])
+                     + [100 * np.mean(s["v_violation_pu"] > 1e-6), 100 * max(0.0, over.max())])
     seeds = np.array(seeds)
     return {"n": len(seeds), "mean": seeds.mean(0), "std": seeds.std(0)}
 
 
+def plot_loading_bands(by_dataset):
+    """Show the fraction of all intervals in each band of worst-branch loading."""
+    fig, axes = plt.subplots(2, 1, figsize=(7.3, 5), sharex=True, layout="constrained")
+    colors = ("#efcf80", "#e79a45", "#c95735", "#8e2742")
+    labels = ("0–5%", "5–10%", "10–20%", ">20%")
+    for ax, (dataset, rows) in zip(axes, by_dataset.items()):
+        methods, bins = zip(*rows)
+        offsets = np.zeros(len(rows))
+        for band, color, values in zip(labels, colors, np.asarray(bins).T):
+            ax.barh(methods, values, height=0.65, left=offsets, color=color, label=band)
+            offsets += values
+        ax.set_title(dataset, loc="left")
+        ax.invert_yaxis()
+        ax.set_xlim(0, 100)
+        ax.set_axisbelow(True)
+        ax.grid(axis="x", alpha=0.25)
+        ax.tick_params(labelsize=9)
+    axes[0].legend(loc="lower center", bbox_to_anchor=(0.5, 1.06), ncol=4,
+                   frameon=False, title="Superamento del limite")
+    axes[-1].set_xlabel("% di tutti gli intervalli da 15 minuti")
+    fig.savefig(FIGURE.parent / "fasce_ramo_piu_carico.pdf")
+    plt.close(fig)
+
+
 def severity_table():
+    by_dataset = {}
     rows = []
     for key, name in (("simbench", "SimBench"), ("dei", "DEI")):
         d = DATASETS[key]
+        bands = []
+        by_dataset[name] = bands
         for label, pattern in (("MPC, previsioni perfette", f"{d['mpc']}/perfect_N32"),
                                ("MPC, 7 giorni precedenti", f"{d['mpc']}/daily_D7_N32"),
                                ("Lagrangiano, gradiente", f"{d['a']}/lagrangian/seed_*"),
                                ("Lagrangiano, PID", f"{d['a']}/lagrangian_pid/seed_*"),
                                ("PPO, penalità tarata (0, 9, 1)", f"{d['d']}/bcp/seed_*"),
-                               ("PPO, penalità non tarata (1, 1, 1)", f"{d['c']}/bcp/seed_*"),
-                               ("PPO originale", f"{d['a']}/original/seed_*")):
+                               ("PPO, penalità uniforme (1, 1, 1)", f"{d['c']}/bcp/seed_*"),
+                               ("PPO standard gym-anm", f"{d['a']}/original/seed_*")):
             t = severity_stats(pattern)
+            bands.append((label, t["mean"][1:5]))
             pm = lambda i: fmt(t["mean"][i], 1) + (f" ± {fmt(t['std'][i], 1)}" if t["n"] > 1 else "")
-            rows.append(", ".join(f"[{c}]" for c in [f"{name}, {label}"] + [pm(i) for i in range(7)]))
+            values = [pm(i) for i in range(7)]
+            if label == "PPO standard gym-anm":
+                values[5] = "—"
+            rows.append(", ".join(f"[{c}]" for c in [f"{name}, {label}", *values]))
+    plot_loading_bands(by_dataset)
     header = ("[*Metodo*], [*Nessun sovraccarico*], [*0–5 %*], [*5–10 %*], [*10–20 %*], [*> 20 %*], "
               "[*Tensione*], [*Sovraccarico max*]")
     body = ",\n    ".join(rows)
@@ -131,7 +164,7 @@ def severity_table():
     {header},
     {body},
   )),
-  caption: [Gravità delle violazioni (test): percentuale di passi per classe di sovraccarico della linea più carica ($max_b S_b \\/ S_(max,b) - 1$), percentuale di passi con violazione di tensione e sovraccarico massimo osservato (%). Per l'RL media ± deviazione standard tra i seed.],
+  caption: [Ogni quarto d’ora entra in una sola fascia, in base al ramo più sopra il limite. Un ramo al 112% del proprio limite ricade nella fascia 10–20%. L’ultima colonna mostra il massimo per run, mediato tra seed per RL.],
 )
 """
 
@@ -149,8 +182,8 @@ def branch_overload_section():
             ("Lagrangiano, gradiente", f"{d['a']}/lagrangian/seed_*", 5),
             ("Lagrangiano, PID", f"{d['a']}/lagrangian_pid/seed_*", 5),
             ("PPO, penalità tarata", f"{d['d']}/bcp/seed_*", 5),
-            ("PPO, penalità non tarata", f"{d['c']}/bcp/seed_*", 5),
-            ("PPO originale", f"{d['a']}/original/seed_*", 1),
+            ("PPO, penalità uniforme", f"{d['c']}/bcp/seed_*", 5),
+            ("PPO standard gym-anm", f"{d['a']}/original/seed_*", 1),
         ))
         reference_starts = None
         for method, label in (("lagrangian", "gradiente"), ("lagrangian_pid", "PID")):
@@ -179,23 +212,23 @@ def branch_overload_section():
     return overload_report(groups, OUT.parent / "sovraccarichi_top10.csv")
 
 
-def lagcost_table():
+def lagcost_table(key, name):
     rows = []
-    for key, name in (("simbench", "SimBench"), ("dei", "DEI")):
-        d = DATASETS[key]
-        for tag, label in (("perfect_N32", "previsioni perfette"), ("daily_D7_N32", "7 giorni precedenti"),
-                           ("weekday_D4_N32", "4 settimane precedenti")):
-            rows.append(row(f"{name}, MPC, {label}, costo originale", stats(f"{d['mpc']}/{tag}"), mpc=True))
-            rows.append(row(f"{name}, MPC, {label}, costo del Lagrangiano", stats(f"{d['mpc']}/{tag}_lagcost"),
-                            bold=True, mpc=True))
-        for method, label in (("lagrangian", "gradiente"), ("lagrangian_pid", "PID")):
-            rows.append(row(f"{name}, Lagrangiano {label}, export 0,1", stats(f"{d['a']}/{method}/seed_*")))
-            if glob.glob(str(RESULTS / d["noexp"] / method / "seed_*/evaluation/eval_results.json")):
-                rows.append(row(f"{name}, Lagrangiano {label}, export 0", stats(f"{d['noexp']}/{method}/seed_*"),
-                                bold=True))
-    return table(rows, "Effetto della penalità sull'energia esportata (test). Il costo originale dell'MPC "
-                       "remunera l'export quanto costa l'import; il costo del Lagrangiano pesa taglio e import "
-                       "con 1 e l'export con 0,1 per MWh.")
+    d = DATASETS[key]
+    for tag, label in (("perfect_N32", "previsioni perfette"), ("daily_D7_N32", "7 giorni precedenti"),
+                       ("weekday_D4_N32", "4 settimane precedenti")):
+        rows.append(row(f"{name}, MPC, {label}, costo originale", stats(f"{d['mpc']}/{tag}"), mpc=True))
+        rows.append(row(f"{name}, MPC, {label}, costo del Lagrangiano", stats(f"{d['mpc']}/{tag}_lagcost"),
+                        bold=True, mpc=True))
+    for method, label in (("lagrangian", "gradiente"), ("lagrangian_pid", "PID")):
+        rows.append(row(f"{name}, Lagrangiano {label}, export 0,1", stats(f"{d['a']}/{method}/seed_*")))
+        if glob.glob(str(RESULTS / d["noexp"] / method / "seed_*/evaluation/eval_results.json")):
+            rows.append(row(f"{name}, Lagrangiano {label}, export 0", stats(f"{d['noexp']}/{method}/seed_*"),
+                            bold=True))
+    return table(rows, f"Test {name}. Per MPC si confrontano due funzioni obiettivo con la stessa previsione. "
+                       "Per i Lagrangiani si confrontano agenti addestrati con peso dell’export pari a 0,1 oppure a zero. "
+                       "Il costo originale dell’MPC remunera l’export quanto costa l’import. "
+                       "Il costo del Lagrangiano pesa taglio e import con 1 e l’export con 0,1 per MWh.")
 
 
 def power_figure():
@@ -248,24 +281,26 @@ def fmt(x, digits=0):
     return f"{x:,.{digits}f}".replace(",", ".") if digits == 0 else f"{x:.{digits}f}".replace(".", ",")
 
 
-def row(label, s, bold=False, mpc=False):
+def row(label, s, bold=False, mpc=False, standard=False):
     reward, cp, viol, curtail, imported, exported = s["mean"]
     rew = fmt(reward) + (f" ± {fmt(s['std'][0])}" if s["n"] > 1 else "")
-    ok = "sì" if cp <= P_LIMIT else "no"
     cp_txt = fmt(cp, 2) + (f" ± {fmt(s['std'][1], 2)}" if s["n"] > 1 else "")
-    cells = [label, "–" if mpc else str(s["n"]), rew, cp_txt, ok, fmt(viol, 1) + " %", fmt(curtail), fmt(imported), fmt(exported)]
+    metrics = [cp_txt, fmt(viol, 1) + " %", fmt(curtail), fmt(imported), fmt(exported)]
+    if standard:
+        metrics = ["—"] * len(metrics)
+    cells = [label, "–" if mpc else str(s["n"]), rew, *metrics]
     if bold:
         cells = [f"*{c}*" for c in cells]
     return ", ".join(f"[{c}]" for c in cells)
 
 
 def table(rows, caption):
-    header = ("[*Metodo*], [*Seed*], [*Reward*], [*$overline(c)_P$*], [*Vincolo*], "
-              "[*Violazioni*], [*Tagliata*], [*Importata*], [*Esportata*]")
+    header = ("[*Metodo*], [*Seed*], [*Reward*], [*Costo linee*], "
+              "[*Passi violati*], [*Taglio*], [*Import*], [*Export*]")
     body = ",\n    ".join(rows)
     return f"""#figure(
-  text(size: 9pt, table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto, auto),
-    align: (left, center, right, right, center, right, right, right, right),
+  text(size: 9pt, table(columns: (1fr, auto, auto, auto, auto, auto, auto, auto),
+    align: (left, center, right, right, right, right, right, right),
     {header},
     {body},
   )),
@@ -283,9 +318,11 @@ def main_table(key, name):
             row("PPO Lagrangiano, gradiente", stats(f"{d['a']}/lagrangian/seed_*"), bold=True),
             row("PPO Lagrangiano, PID", stats(f"{d['a']}/lagrangian_pid/seed_*"), bold=True),
             row("PPO, penalità fissa tarata (0, 9, 1)", stats(f"{d['d']}/bcp/seed_*")),
-            row("PPO, penalità fissa non tarata (1, 1, 1)", stats(f"{d['c']}/bcp/seed_*")),
-            row("PPO originale (senza vincoli)", stats(f"{d['a']}/original/seed_*"))]
-    return table(rows, f"Confronto tra i metodi sul test {name} (2 milioni di passi per l'RL).")
+            row("PPO, penalità fissa uniforme (1, 1, 1)", stats(f"{d['c']}/bcp/seed_*")),
+            row("PPO standard gym-anm", stats(f"{d['a']}/original/seed_*"), standard=True)]
+    return table(rows, f"Test {name}. Le righe MPC mostrano quanto cambia il controllo con le previsioni. "
+                       "Le righe PPO confrontano penalità di training adattive e fisse. "
+                       "Tutti i modelli RL sono stati addestrati per 2 milioni di passi.")
 
 
 def length_table():
@@ -295,7 +332,7 @@ def length_table():
         for method, label in (("lagrangian", "gradiente"), ("lagrangian_pid", "PID")):
             rows.append(row(f"{name}, {label}, 500 mila passi", stats(f"{d['old']}/{method}/seed_*")))
             rows.append(row(f"{name}, {label}, 2 milioni di passi", stats(f"{d['a']}/{method}/seed_*"), bold=True))
-    return table(rows, "Effetto della durata del training sui metodi Lagrangiani (test).")
+    return table(rows, "Come cambiano reward, violazioni e scambi di energia passando da 500 mila a 2 milioni di passi di training? Il confronto è tra run dello stesso metodo e dataset.")
 
 
 def time_table():
@@ -304,35 +341,91 @@ def time_table():
     for method, label in (("lagrangian", "gradiente"), ("lagrangian_pid", "PID")):
         rows.append(row(f"{label}, solo ora del giorno", stats(f"{d['a']}/{method}/seed_*")))
         rows.append(row(f"{label}, ora e giorno della settimana", stats(f"{d['b']}/{method}/seed_*"), bold=True))
-    return table(rows, "Effetto dell'informazione temporale nell'osservazione (test SimBench, 2 milioni di passi).")
+    return table(rows, "Su SimBench confrontiamo le versioni che osservano solo l’ora con quelle che osservano anche il giorno della settimana. Entrambe sono addestrate per 2 milioni di passi.")
 
 
 DOC = """#import "@local/dei-report:0.1.0": *
 
 #show: dei-report.with(
-  titolo: [Confronto tra MPC e PPO vincolato: campagna 8],
+  titolo: [Confronto tra MPC e PPO vincolato — campagne 8 e 9],
   autore: "Emanuele Pase",
   indice: false,
   capitoli: false,
 )
 
 #show table.cell: set par(justify: false)
+#set heading(numbering: none)
+
+= Campagna 8 — Confronto dei metodi
+
+== Come leggere le tabelle
+
+- *Reward.* Punteggio ANM cumulato per episodio, espresso nella scala del benchmark.
+- *Costo linee.* Indice normalizzato, adimensionale. La soglia 0,5 si riferisce alla sua media.
+- *Passi violati (%).* Quota dei quarti d’ora con almeno una violazione rilevata.
+- *Taglio, import ed export (MWh).* Energia rinnovabile tagliata ed energia prelevata dalla rete o immessa in rete, cumulate per episodio. Nel grafico giornaliero la potenza scambiata è invece in MW.
+
+== Penalità durante il training
+
+- *PPO Lagrangiano, gradiente o PID.* Entrambi adattano i pesi dei vincoli durante l’addestramento. Cambia la regola di aggiornamento.
+- *PPO a penalità fissa.* I pesi, nell’ordine tensione, linee e reattiva, sono (0, 9, 1) nella versione tarata e (1, 1, 1) in quella uniforme.
+- *PPO standard gym-anm.* Usa il reward del benchmark, che include penalità di rete. Il trattino indica una metrica che il valutatore non ha rilevato per questo ambiente. I carichi fisici dei rami sono disponibili.
+
+Il numero di seed indica quante run RL entrano nella media. I valori dopo ±
+sono deviazioni standard tra seed. Per MPC la colonna dei seed non si applica.
+
+== SimBench
 
 {simbench}
 
+== DEI
+
 {dei}
+
+= Campagne 6–8 — Cosa cambia nel training
+
+== Durata del training
 
 {length}
 
+== Informazione temporale
+
 {time}
+
+= Campagna 8 — Sicurezza operativa
+
+== Tipi di violazione
 
 {types}
 
+== Ramo più carico
+
+#figure(
+  image("figure/fasce_ramo_piu_carico.pdf", width: 100%),
+  caption: [Frequenza per fascia di gravità. Ogni intervallo è classificato usando il ramo
+  più carico. La lunghezza totale della barra indica la quota di tutti gli intervalli
+  con almeno un sovraccarico. La parte fino al 100% corrisponde agli intervalli senza sovraccarico.],
+)
+
 {severity}
+
+== Profilo di scambio
 
 {power}
 
-{lagcost}
+= Campagne 8 e 9 — Penalità sull’export
+
+== SimBench
+
+{lagcost_simbench}
+
+#pagebreak(weak: true)
+
+== DEI
+
+{lagcost_dei}
+
+#pagebreak(weak: true)
 
 {branch_overload}
 """
@@ -342,6 +435,8 @@ if __name__ == "__main__":
     OUT.write_text(DOC.format(simbench=main_table("simbench", "SimBench"), dei=main_table("dei", "DEI"),
                               length=length_table(), time=time_table(),
                               types=type_table(), severity=severity_table(),
-                              power=power_figure(), lagcost=lagcost_table(),
+                              power=power_figure(),
+                              lagcost_simbench=lagcost_table("simbench", "SimBench"),
+                              lagcost_dei=lagcost_table("dei", "DEI"),
                               branch_overload=branch_overload_section()))
     print(f"Written {OUT}; compile with: typst compile --pages 2- {OUT.name}")
