@@ -62,3 +62,6 @@ gym-anm-exp/results
 # Ignore debug files #
 ######################
 debug.py
+
+# Local reports
+/report/
